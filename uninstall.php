@@ -2,8 +2,10 @@
 
 // Deleted from the Plugins screen: the gateway's settings go (its keys and
 // signing secrets with them), and WP Travel Engine's switch for it and its
-// place among the gateways. Bookings and payments keep their statuses, notes
-// and Orboni's session ids: they are the site's records.
+// place among the gateways; its scheduled read-backs and closes, the closes
+// kept for them (a paid payment's other pages), and the locks an interrupted
+// request left. Bookings and payments keep their statuses, notes and Orboni's
+// session ids: they are the site's records.
 defined('WP_UNINSTALL_PLUGIN') || exit;
 
 delete_option('orboni_wte_settings');
@@ -25,3 +27,10 @@ if (is_array($orboni_wte_order)) {
 }
 
 wp_unschedule_hook('orboni_wte_check_payment');
+wp_unschedule_hook('orboni_wte_close_pages');
+
+// The closes kept on payments (post meta, the plugin's alone), and the locks a request left (kept outside the options' cache).
+delete_post_meta_by_key('_orboni_close');
+global $wpdb;
+// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- as above.
+$wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", $wpdb->esc_like('orboni_wte_lock_').'%'));

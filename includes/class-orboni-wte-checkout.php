@@ -600,13 +600,14 @@ class Orboni_WTE_Checkout
             if ($why !== '' && $why !== 'settle') {
                 return self::refused($why);
             }
-            // Short only once the payment's own record says so: paid in full and not recorded yet
-            // (the webhook has the payment, or a step of it failed) is money on its way.
+            // Short once the payment's own record says so, or the page paid in full does not pay it as it is now (read
+            // while another request records it); paid in full and covering it, not recorded yet (the webhook has the
+            // payment, or a step of it failed), is money on its way.
             if (Orboni_WTE_Payments::paid_short($payment_id)) {
                 return self::refused('settle');
             }
 
-            return self::refused(($session['payment_status'] ?? '') === 'held' ? 'held' : 'moving');
+            return self::refused(self::arrived($payment_id, $session));
         }
 
         $page = self::session_url($payment_id, new Orboni_WTE_Api($key), $amount, $currency, $mode, $limited, $session);
@@ -729,8 +730,13 @@ class Orboni_WTE_Checkout
             if (is_array($current) && self::money_moving($current)) {
                 // Paid, or on its way, since it was last read: the payment follows that, never a second page.
                 Orboni_WTE_Payments::sync($payment_id, $existing);
+                $why = self::settled($payment_id);
+                if ($why !== '' && $why !== 'moving') {
+                    // Recorded just now: paid, refused, held, part paid, short.
+                    return self::refused($why);
+                }
 
-                return self::refused(($current['payment_status'] ?? '') === 'held' ? 'held' : 'moving');
+                return self::refused(self::arrived($payment_id, $current));
             }
         }
 
@@ -739,6 +745,14 @@ class Orboni_WTE_Checkout
         if (self::reusable($current) && Orboni_WTE_Payments::belongs($payment_id, $current) && Orboni_WTE_Payments::meta($payment_id, Orboni_WTE_Payments::META_AMOUNT) === $priced
             && strpos((string) $current['id'], $mode === 'test' ? 'cs_test_' : 'cs_live_') === 0) {
             Orboni_WTE_Log::info(sprintf('Payment %d: session %s reused.', $payment_id, $current['id']));
+
+            return (string) $current['url'];
+        }
+        // A coin chosen on the open page for the same amount and details: the customer may be paying it. Not replaced,
+        // whatever time it has left: a second page beside it would take a payment of its own.
+        if (Orboni_WTE_Payments::picking($payment_id, $current) && is_string($current['url'] ?? null) && Orboni_WTE_Payments::meta($payment_id, Orboni_WTE_Payments::META_AMOUNT) === $priced
+            && strpos((string) $current['id'], $mode === 'test' ? 'cs_test_' : 'cs_live_') === 0) {
+            Orboni_WTE_Log::info(sprintf('Payment %d: session %s, with a coin chosen on it, opened again.', $payment_id, $current['id']));
 
             return (string) $current['url'];
         }
@@ -842,15 +856,17 @@ class Orboni_WTE_Checkout
 
     /**
      * The page a new one replaced because the payment's amount or its
-     * customer's details changed, closed when it is open with nothing paid
-     * on it and this site's: the customer pays the new amount, from the
-     * corrected details, on the new one only.
+     * customer's details changed, closed while nobody may be paying it
+     * ({@see Orboni_WTE_Payments::is_untouched()}: this site's, open,
+     * nothing paid, within its time, no coin chosen): the customer pays the
+     * new amount, from the corrected details, on the new one only. One with a
+     * coin chosen on it is left to run out; a payment on it is said.
      *
      * @param  mixed  $previous  the page current before, as read
      */
     private static function close_replaced($payment_id, $previous)
     {
-        if (! is_array($previous) || ($previous['status'] ?? '') !== 'open' || ($previous['payment_status'] ?? '') !== 'unpaid' || ! Orboni_WTE_Payments::belongs($payment_id, $previous)) {
+        if (! Orboni_WTE_Payments::is_untouched($payment_id, $previous)) {
             return;
         }
         $previous_key = Orboni_WTE_Settings::key_for_session((string) $previous['id']);
@@ -868,6 +884,25 @@ class Orboni_WTE_Checkout
                 (string) $previous['id']
             ));
         }
+    }
+
+    /**
+     * What to tell the customer of money on the payment's page that has not
+     * paid it (yet), as read just now: for a page paid in full, `moving` when
+     * it pays the payment as it is now (still being recorded, by another
+     * request that holds the booking or after a step that failed), `settle`
+     * when it does not; `held` for money held for the site's review;
+     * `moving` for anything else on its way.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    public static function arrived($payment_id, array $session)
+    {
+        if (($session['status'] ?? '') === 'complete' && ($session['payment_status'] ?? '') === 'paid') {
+            return Orboni_WTE_Payments::covered($payment_id, $session) ? 'moving' : 'settle';
+        }
+
+        return ($session['payment_status'] ?? '') === 'held' ? 'held' : 'moving';
     }
 
     /** "<amount><currency> <a hash of the session's body>": a page is reused only for the same. @param  array<string, mixed>  $body */

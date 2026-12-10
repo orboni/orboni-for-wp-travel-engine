@@ -155,6 +155,23 @@ class Orboni_WTE_Payments
      */
     public const META_RESIZED = '_orboni_resized';
 
+    /**
+     * A paid payment's other pages, still to be closed: kept ("<time> <token>
+     * [pages that failed]") while a webhook's request, or one that could not
+     * have the booking's lock, leaves the close to {@see CLOSE_HOOK} or the
+     * payment's next read-back.
+     */
+    public const META_CLOSE = '_orboni_close';
+
+    /** The pages the back link left open for the coin chosen on them, said once each (JSON). */
+    public const META_SPARED = '_orboni_spared';
+
+    /** The WP-Cron event that closes what a webhook's request kept: its answer never waits on Orboni. */
+    public const CLOSE_HOOK = 'orboni_wte_close_pages';
+
+    /** Seconds after a webhook's request kept its close before the event runs: that request holds the booking's lock until it ends. */
+    private const CLOSE_DELAY = 60;
+
     public const EVENTS_KEPT = 30;
 
     public const NOTES_KEPT = 100;
@@ -241,6 +258,15 @@ class Orboni_WTE_Payments
     /** @var bool whether {@see close_later()} is hooked to the request's end */
     private static $hooked = false;
 
+    /** @var bool this request is Orboni's webhook: a paid payment's other pages are closed apart from it */
+    private static $answering = false;
+
+    /** @var array<int, true> paid payments whose other pages are closed once this request's answer is sent */
+    private static $paid_closes = [];
+
+    /** @var bool whether {@see close_at_end()} is hooked */
+    private static $closing = false;
+
     public static function register()
     {
         add_action(self::CHECK_HOOK, [self::class, 'check']);
@@ -251,6 +277,7 @@ class Orboni_WTE_Payments
         // A booking or a payment deleted for good, before its meta goes.
         add_action('before_delete_post', [self::class, 'deleting'], 10, 1);
         add_action('wp_trash_post', [self::class, 'trashing'], 5, 1);
+        add_action(self::CLOSE_HOOK, [self::class, 'close_queued']);
     }
 
     /** The payment as it is in the database now, or null. @return \WPTravelEngine\Core\Models\Post\Payment|null */
@@ -665,7 +692,11 @@ class Orboni_WTE_Payments
      * chain, still not complete after the watch). Plain text, a link to the
      * booking's screen.
      *
-     * @return bool whether it was sent now (false when it was sent before)
+     * The reason is marked before the email goes (every one kept), so an
+     * email the site's mailer refuses is logged as such and not sent again:
+     * the payment's note says it all the same.
+     *
+     * @return bool whether it was sent now (false when it was sent before, or the mailer refused it)
      */
     public static function alert($payment_id, $reason, $text)
     {
@@ -694,15 +725,51 @@ class Orboni_WTE_Payments
                 self::code($payment_id),
                 admin_url('post.php?post='.self::booking_id($payment_id).'&action=edit')
             )."\n";
-        wp_mail((string) get_option('admin_email'), sprintf(
-            /* translators: 1: site name, 2: the booking's number */
-            __('[%1$s] A crypto payment needs your attention: booking #%2$s', 'orboni-for-wp-travel-engine'),
-            $site,
-            self::code($payment_id)
-        ), $body);
+        try {
+            $sent = wp_mail((string) get_option('admin_email'), sprintf(
+                /* translators: 1: site name, 2: the booking's number */
+                __('[%1$s] A crypto payment needs your attention: booking #%2$s', 'orboni-for-wp-travel-engine'),
+                $site,
+                self::code($payment_id)
+            ), $body);
+        } catch (Throwable $e) {
+            // Another plugin's mailer: the note says it all the same.
+            Orboni_WTE_Log::error(sprintf('Payment %d: the email to the site\'s admin failed (%s): %s', (int) $payment_id, $reason, $e->getMessage()));
+
+            return false;
+        }
+        if (! $sent) {
+            // The site's mailer refused it: logged, and not tried again (the note says it all the same).
+            Orboni_WTE_Log::error(sprintf('Payment %d: the email to the site\'s admin could not be sent (%s).', (int) $payment_id, $reason));
+
+            return false;
+        }
         Orboni_WTE_Log::error(sprintf('Payment %d: the site\'s admin was emailed (%s).', (int) $payment_id, $reason));
 
         return true;
+    }
+
+    /**
+     * True the first time it is asked for this payment and `$what`, marked
+     * among the reasons said ({@see META_ALERTED}, every one kept): a note
+     * written once, however many closes or reads come by it.
+     */
+    private static function first_time($payment_id, $what)
+    {
+        if (self::alerted($payment_id, $what)) {
+            return false;
+        }
+        $said = array_values(array_filter(self::json_meta($payment_id, self::META_ALERTED), 'is_string'));
+        $said[] = $what;
+        self::set_list($payment_id, self::META_ALERTED, $said);
+
+        return true;
+    }
+
+    /** Whether the site's admin was emailed (or the email tried) for this reason already. */
+    private static function alerted($payment_id, $reason)
+    {
+        return in_array($reason, array_values(array_filter(self::json_meta($payment_id, self::META_ALERTED), 'is_string')), true);
     }
 
     /**
@@ -750,6 +817,9 @@ class Orboni_WTE_Payments
             return;
         }
         $type = get_post_type((int) $object_id);
+        if ($type === 'wte-payments' && $meta_key === 'payment_status' && is_string($value) && ! self::succeeded($value) && self::paid_by_us((int) $object_id)) {
+            self::set_back((int) $object_id, $value);
+        }
         if ($type === 'booking') {
             self::touch((int) $object_id);
         } elseif ($type === 'wte-payments') {
@@ -761,6 +831,40 @@ class Orboni_WTE_Payments
                 self::$touched[-(int) $object_id] = true;
                 self::hook();
             }
+        }
+    }
+
+    /**
+     * A payment crypto paid, set to another status by someone else: a note.
+     * The booking's screen saves its payments' statuses from its form, so a
+     * screen opened before the payment was recorded and saved after it puts
+     * back the status it showed (Pending). WP Travel Engine 6.9's screen
+     * saves through its REST app, which posts no field of this plugin's, so
+     * a stale save is not told from a meant one: the note asks to check it.
+     * Nothing is changed back by itself.
+     */
+    private static function set_back($payment_id, $status)
+    {
+        $lock = self::lock_name($payment_id);
+        if (! Orboni_WTE_Lock::take($lock)) {
+            // Another request writes the payment's notes now: the line goes to the log instead of being lost there.
+            Orboni_WTE_Log::error(sprintf('Payment %d: paid with crypto, set to %s by someone else (its booking\'s screen, say).', (int) $payment_id, (string) $status));
+
+            return;
+        }
+        try {
+            $paid_by = self::step($payment_id)[1];
+            self::note($payment_id, sprintf(
+                /* translators: 1: Orboni checkout session id, 2: the payment's new status, e.g. "pending" */
+                __('This payment was paid with crypto (Orboni payment page %1$s), and its status was set to %2$s by someone else: on the booking\'s screen, say (one opened before the payment was recorded and saved after it puts back the status it showed then). If that was not meant, set it back to Completed.', 'orboni-for-wp-travel-engine'),
+                $paid_by,
+                $status
+            ));
+        } catch (Throwable $e) {
+            // A listener of WordPress's: the change itself goes on.
+            Orboni_WTE_Log::error(sprintf('Payment %d: set to %s after it was paid, but that could not be noted: %s', (int) $payment_id, (string) $status, $e->getMessage()));
+        } finally {
+            Orboni_WTE_Lock::release($lock);
         }
     }
 
@@ -971,8 +1075,11 @@ class Orboni_WTE_Payments
         }
         if (self::succeeded(get_post_meta((int) $payment_id, 'payment_status', true)) || self::due_minor($payment_id) <= 0) {
             self::paid_elsewhere($payment_id);
+            // Its pages nobody may be paying closed, as when crypto pays it: one with a coin chosen on it is left, and money on
+            // it said.
+            self::close_paid($payment_id);
 
-            return __('The booking was paid another way', 'orboni-for-wp-travel-engine');
+            return '';
         }
         // Less due now than the open page asks (part of it paid another way, the price lowered): that page is closed, so it
         // is never paid for more than is due, but only while nobody may be paying it ({@see untouched()}); the booking keeps
@@ -1014,8 +1121,68 @@ class Orboni_WTE_Payments
             Orboni_WTE_Log::error(sprintf('Payment %d: session %s could not be read to see whether it can be closed: %s', (int) $payment_id, $session_id, $session->get_error_message()));
         }
 
+        return self::is_untouched($payment_id, $session);
+    }
+
+    /**
+     * A page of this payment that nobody may be paying, as just read: this
+     * site's, open, nothing paid, within its time, and no coin chosen on it.
+     * A coin chosen means an address was shown, and the customer may have
+     * sent to it from an exchange; Orboni's page chooses the coin by itself
+     * when it offers only one.
+     *
+     * @param  mixed  $session
+     */
+    public static function is_untouched($payment_id, $session)
+    {
         return is_array($session) && self::belongs($payment_id, $session) && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid'
             && (int) ($session['expires_at'] ?? 0) > time() && array_key_exists('payment', $session) && $session['payment'] === null;
+    }
+
+    /**
+     * A page of this payment, open with nothing paid, with a coin chosen on
+     * it: the customer may be paying it.
+     *
+     * @param  mixed  $session
+     */
+    public static function picking($payment_id, $session)
+    {
+        return is_array($session) && self::belongs($payment_id, $session)
+            && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid'
+            && ! empty($session['payment']);
+    }
+
+    /**
+     * The back link left this page open for the coin chosen on it: true the
+     * first time, so its note is written once however often the customer
+     * comes back by it.
+     */
+    public static function spare($payment_id, $session_id)
+    {
+        $spared = array_values(array_filter(self::json_meta($payment_id, self::META_SPARED), 'is_string'));
+        if (in_array((string) $session_id, $spared, true)) {
+            return false;
+        }
+        $spared[] = (string) $session_id;
+        self::set_list($payment_id, self::META_SPARED, array_slice($spared, -self::PAGES_READ));
+
+        return true;
+    }
+
+    /**
+     * Whether the page, paid in full, pays the payment as it is now (what is
+     * due from it, in its currency and mode): read only, nothing noted. What
+     * the customer is told while another request records it.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    public static function covered($payment_id, array $session)
+    {
+        $due = self::due_minor($payment_id);
+
+        return ! empty($session['livemode']) === (self::mode($payment_id) === 'live')
+            && strtoupper((string) ($session['currency'] ?? '')) === self::currency($payment_id)
+            && $due > 0 && (int) ($session['amount_total'] ?? 0) >= $due;
     }
 
     /**
@@ -1062,18 +1229,23 @@ class Orboni_WTE_Payments
      * what another request has applied. A step that fails is logged, and a
      * later call goes on from it; the event is taken only after them all.
      *
+     *
+     * @param  string  $note  a note to write first, under the lock (what the caller did: the back link closed a page)
      * @return array{0: string, 1: array<string, mixed>|null} `applied`,
      *                                                        `duplicate` (an event already taken), `none` (no such payment) or
      *                                                        `gone` (Orboni has no such session); or, to be tried again, `busy`,
      *                                                        `unavailable` (Orboni did not answer, or no key reads it) or
      *                                                        `failed`. Then the session, when it was read.
      */
-    public static function sync($payment_id, $session_id, $event = '', $event_id = '')
+    public static function sync($payment_id, $session_id, $event = '', $event_id = '', $note = '')
     {
         $payment_id = (int) $payment_id;
         $lock = self::lock_name($payment_id);
         if (! Orboni_WTE_Lock::take($lock)) {
             self::check_again($payment_id);
+            if ($note !== '') {
+                Orboni_WTE_Log::error(sprintf('Payment %d: %s', $payment_id, $note));
+            }
 
             return ['busy', null];
         }
@@ -1082,6 +1254,9 @@ class Orboni_WTE_Payments
         try {
             if (! self::ours($payment_id)) {
                 return ['none', null];
+            }
+            if ($note !== '') {
+                self::note($payment_id, $note);
             }
 
             $taken = self::json_meta($payment_id, self::META_EVENTS);
@@ -1111,6 +1286,7 @@ class Orboni_WTE_Payments
             $session = $read;
 
             self::apply($payment_id, $session, $event);
+            self::keep_end($payment_id, $session);
             self::keep_watching($payment_id, $session);
 
             if ($event_id !== '') {
@@ -1126,6 +1302,52 @@ class Orboni_WTE_Payments
             return ['failed', $session];
         } finally {
             Orboni_WTE_Lock::release($lock);
+        }
+    }
+
+    /**
+     * While the payment's current page reads open past its time (Orboni holds
+     * a page open while a network cannot be read), or the end kept has passed
+     * while the page reads open, the end kept here is at least its next read,
+     * CHECK_AGAIN minutes on, and at least the page's own end, and never
+     * moved back: the release of a page that cannot be
+     * read a day after it ended, and a late payment's day, count from when it
+     * really ends. It is read again CHECK_AGAIN minutes on, as long as it
+     * reads so: once it reads run out, its booking is released then, and the
+     * read-backs of a page's end (a late payment) are set from the end kept,
+     * whatever webhook comes.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function keep_end($payment_id, array $session)
+    {
+        $status = (string) ($session['status'] ?? '');
+        if (! in_array($status, ['open', 'expired'], true) || (string) ($session['id'] ?? '') !== self::meta($payment_id, self::META_SESSION) || ! self::belongs($payment_id, $session)) {
+            return;
+        }
+        $kept = (int) self::meta($payment_id, self::META_EXPIRES);
+        if ($status === 'open') {
+            if ($kept < time() || (int) ($session['expires_at'] ?? 0) <= time()) {
+                if ($kept < time()) {
+                    // A quarter of an hour on, when it is read again, or the page's own end when Orboni gave it a later one:
+                    // till then the page counts as open (page_open()), so nothing releases its booking while Orboni holds it.
+                    self::set_meta($payment_id, self::META_EXPIRES, (string) max(time() + self::CHECK_AGAIN * MINUTE_IN_SECONDS, (int) ($session['expires_at'] ?? 0)));
+                }
+                // Open past its time: read again soon, whether or not another read-back was set.
+                self::add_check($payment_id, time() + self::CHECK_AGAIN * MINUTE_IN_SECONDS);
+            }
+
+            return;
+        }
+        // Run out after it was read open past its time: the read-backs after a page's end, from the end kept
+        // (those already set, or past, are left as they are).
+        if ($kept > (int) ($session['expires_at'] ?? 0) + MINUTE_IN_SECONDS) {
+            foreach (self::CHECK_AFTER_EXPIRY as $minutes) {
+                $at = $kept + $minutes * MINUTE_IN_SECONDS;
+                if ($at > time()) {
+                    wp_schedule_single_event($at, self::CHECK_HOOK, [(int) $payment_id]);
+                }
+            }
         }
     }
 
@@ -1194,12 +1416,9 @@ class Orboni_WTE_Payments
         }
     }
 
-    /** One of the payment's pages, as last read back, has money on its way, held, or part paid while open, and the payment still waits. */
+    /** One of the payment's pages, as last read back, has money on its way, held, or part paid while open, whether or not the payment waits for it. */
     private static function watched($payment_id)
     {
-        if (! self::waiting($payment_id)) {
-            return false;
-        }
         foreach (self::states($payment_id) as $state) {
             [$status, $payment] = array_pad(explode(':', (string) $state, 2), 2, '');
             if (in_array($payment, ['processing', 'held'], true) || ($payment === 'partially_paid' && $status === 'open')) {
@@ -1211,12 +1430,14 @@ class Orboni_WTE_Payments
     }
 
     /**
-     * Money on its way, held for review, or part paid on a page still open,
-     * for a payment still waiting: read back again, further apart the longer
-     * ago its page ended, for 14 days, so it is recorded once final (or
-     * accepted in the Orboni dashboard) even when no webhook comes. When the
-     * 14 days are over and it is still not complete, the site's admin is
-     * emailed once.
+     * Money on its way, held for review, or part paid on a page still open:
+     * read back again, further apart the longer ago its page ended, for 14
+     * days, so it is recorded once final (or accepted in the Orboni
+     * dashboard) even when no webhook comes; on a payment that no longer
+     * waits for it (cancelled, paid another way or by another page), so its
+     * note and its email come once it lands or leaves the chain. When the 14
+     * days are over and it is still not complete, the site's admin is
+     * emailed once a page.
      *
      * @param  array<string, mixed>  $session
      */
@@ -1224,7 +1445,7 @@ class Orboni_WTE_Payments
     {
         $payment = (string) ($session['payment_status'] ?? '');
         $on_its_way = in_array($payment, ['processing', 'held'], true) || ($payment === 'partially_paid' && ($session['status'] ?? '') === 'open');
-        if (! $on_its_way || ! self::belongs($payment_id, $session) || ! self::waiting($payment_id)) {
+        if (! $on_its_way || ! self::belongs($payment_id, $session)) {
             return;
         }
 
@@ -1235,53 +1456,68 @@ class Orboni_WTE_Payments
             return;
         }
 
-        // The last read of the watch: nothing reads it again by itself.
-        if (self::alert($payment_id, 'watch', sprintf(
-            /* translators: 1: the booking's number, 2: Orboni session id, 3: what Orboni shows, e.g. "processing" or "held" */
-            __('A crypto payment (booking #%1$s) has not been completed after 14 days: its Orboni payment page %2$s still shows it %3$s. The booking still holds its seats. Check it in the Orboni dashboard: accept it there, or settle it with the customer.', 'orboni-for-wp-travel-engine'),
+        // The last read of the watch: nothing reads it again by itself. Said once a page, the email sent or not.
+        $reason = 'watch:'.(string) $session['id'];
+        if (self::alerted($payment_id, $reason)) {
+            return;
+        }
+        $waits = self::waiting($payment_id);
+        self::alert($payment_id, $reason, sprintf(
+            $waits
+                /* translators: 1: the booking's number, 2: Orboni session id, 3: what Orboni shows, e.g. "processing" or "held" */
+                ? __('A crypto payment (booking #%1$s) has not been completed after 14 days: its Orboni payment page %2$s still shows it %3$s. The booking still holds its seats. Check it in the Orboni dashboard: accept it there, or settle it with the customer.', 'orboni-for-wp-travel-engine')
+                /* translators: 1: the booking's number, 2: Orboni session id, 3: what Orboni shows, e.g. "processing" or "held" */
+                : __('A crypto payment on Orboni payment page %2$s of booking #%1$s, which no longer waits for it, has not been completed after 14 days: the page still shows it %3$s. Check it in the Orboni dashboard, and send the money back to the customer if it arrives.', 'orboni-for-wp-travel-engine'),
             self::code($payment_id),
             (string) $session['id'],
             $payment
-        ))) {
-            self::note($payment_id, sprintf(
-                /* translators: %s: Orboni session id */
-                __('Its payment on Orboni page %s was still not complete 14 days after the page ended, and is no longer checked by itself; the site\'s admin was emailed. Accept it in the Orboni dashboard, or settle it with the customer.', 'orboni-for-wp-travel-engine'),
-                (string) $session['id']
-            ));
-        }
+        ));
+        self::note($payment_id, sprintf(
+            /* translators: %s: Orboni session id */
+            __('Its payment on Orboni page %s was still not complete 14 days after the page ended, and is no longer checked by itself; the site\'s admin was emailed. Accept it in the Orboni dashboard, or settle it with the customer.', 'orboni-for-wp-travel-engine'),
+            (string) $session['id']
+        ));
     }
 
     /** A scheduled read-back: the payment's newest pages, the oldest of them first. */
     public static function check($payment_id)
     {
         $payment_id = (int) $payment_id;
-        if (! self::ours($payment_id)) {
-            wp_clear_scheduled_hook(self::CHECK_HOOK, [$payment_id]);
-
-            return;
-        }
-
-        self::read_back($payment_id);
-        $lock = self::lock_name($payment_id);
-        if (! Orboni_WTE_Lock::take($lock)) {
-            self::check_again($payment_id);
-
-            return;
-        }
         try {
-            if (self::meta($payment_id, self::META_LOOK) !== '') {
-                self::set_meta($payment_id, self::META_LOOK, '');
-                self::give_up($payment_id);
-                self::close_now([$payment_id]);
+            if (! self::ours($payment_id)) {
+                wp_clear_scheduled_hook(self::CHECK_HOOK, [$payment_id]);
+
+                return;
             }
-            self::release_stale($payment_id);
-            self::release_resized($payment_id);
-            self::release_held($payment_id);
+
+            self::read_back($payment_id);
+            $lock = self::lock_name($payment_id);
+            if (! Orboni_WTE_Lock::take($lock)) {
+                self::check_again($payment_id);
+
+                return;
+            }
+            try {
+                if (self::meta($payment_id, self::META_LOOK) !== '') {
+                    self::set_meta($payment_id, self::META_LOOK, '');
+                    self::give_up($payment_id);
+                    self::close_now([$payment_id]);
+                }
+                self::release_stale($payment_id);
+                self::release_resized($payment_id);
+                self::release_held($payment_id);
+            } finally {
+                Orboni_WTE_Lock::release($lock);
+            }
+            self::close_kept($payment_id);
         } catch (Throwable $e) {
             Orboni_WTE_Log::error(sprintf('Payment %d: %s Tried again later.', $payment_id, $e->getMessage()));
-            self::check_again($payment_id);
-        } finally {
-            Orboni_WTE_Lock::release($lock);
+            try {
+                self::check_again($payment_id);
+            } catch (Throwable $again) {
+                // The database itself failing, say: nothing is set, and the cron callback ends quietly.
+                Orboni_WTE_Log::error(sprintf('Payment %d: the next read-back could not be set either: %s', $payment_id, $again->getMessage()));
+            }
         }
     }
 
@@ -1736,9 +1972,12 @@ class Orboni_WTE_Payments
         }
 
         if (! self::waiting($payment_id)) {
-            // Cancelled in the admin, paid another way or switched meanwhile: not changed by itself. Money that arrives anyway is said.
+            // Cancelled in the admin, paid another way or switched meanwhile: not changed by itself. Money that arrives anyway is said,
+            // and so is money seen there before that is gone.
             if ($paid_here || in_array($payment, ['processing', 'partially_paid', 'held'], true)) {
                 self::left_alone($payment_id, $session);
+            } else {
+                self::vanished($payment_id, $session, __('This booking no longer waits for it: nothing is to be sent back for it.', 'orboni-for-wp-travel-engine'));
             }
         } elseif ($paid_here) {
             if (! self::complete($payment_id, $session)) {
@@ -1761,6 +2000,20 @@ class Orboni_WTE_Payments
     private static function left_alone($payment_id, array $session)
     {
         $status = self::booking_status(self::booking_id($payment_id));
+        if ((string) ($session['payment_status'] ?? '') === 'processing') {
+            // On its way only: said once a page (not again as the page's own status moves on), and emailed once it
+            // lands (or if it leaves the chain).
+            if ((string) (explode(':', (string) (self::states($payment_id)[(string) $session['id']] ?? ''), 2)[1] ?? '') === 'processing') {
+                return;
+            }
+            self::note($payment_id, sprintf(
+                /* translators: %s: Orboni session id */
+                __('A payment is on its way to Orboni session %s for this booking, which no longer waits for it. It is not counted for it: once it is final, a note here says so.', 'orboni-for-wp-travel-engine'),
+                (string) $session['id']
+            ));
+
+            return;
+        }
         if (! self::booking($payment_id) || in_array($status, [self::CANCELED, 'refunded'], true)) {
             $reason = 'not_waiting_cancelled';
             $text = sprintf(
@@ -1796,7 +2049,38 @@ class Orboni_WTE_Payments
         }
         self::note($payment_id, $text);
         Orboni_WTE_Log::error(sprintf('Payment %d: paid on session %s while not waiting for it.', $payment_id, $session['id']));
-        self::alert($payment_id, $reason.':'.(string) $session['id'], $text);
+        // Once a page and kind: held, part of it, or all of it.
+        self::alert($payment_id, $reason.':'.(string) $session['id'].':'.(string) ($session['payment_status'] ?? ''), $text);
+    }
+
+    /**
+     * Money a page had (on its way, held, part paid, paid) that Orboni now
+     * shows unpaid: it left the chain, or never confirmed. Judged by the page
+     * as just read; its state as last applied says what money was on it. A
+     * note, and one email to the site's admin.
+     *
+     * @param  array<string, mixed>  $session
+     * @param  string  $then  what it means for the booking
+     * @return bool whether it was so
+     */
+    private static function vanished($payment_id, array $session, $then)
+    {
+        $id = (string) $session['id'];
+        $was = (string) (explode(':', (string) (self::states($payment_id)[$id] ?? ''), 2)[1] ?? '');
+        if ((string) ($session['payment_status'] ?? '') !== 'unpaid' || ! in_array($was, ['processing', 'held', 'partially_paid', 'paid'], true)) {
+            return false;
+        }
+        $text = sprintf(
+            /* translators: 1: Orboni session id, 2: the booking's number */
+            __('The payment that was on its way to Orboni payment page %1$s (booking #%2$s), or that arrived on it, is no longer there: it left the chain, or was never confirmed. Nothing arrived from it.', 'orboni-for-wp-travel-engine'),
+            $id,
+            self::code($payment_id)
+        ).' '.$then;
+        self::note($payment_id, $text);
+        Orboni_WTE_Log::error(sprintf('Payment %d: the money on session %s (%s) is gone.', (int) $payment_id, $id, $was));
+        self::alert($payment_id, 'vanished:'.$id.':'.$was, $text);
+
+        return true;
     }
 
     /**
@@ -1853,18 +2137,7 @@ class Orboni_WTE_Payments
 
         // Money that was on its way to this page, or held on it, and is no longer there: it left the chain, or never
         // confirmed (Orboni shows the page unpaid again).
-        $was = (string) (self::states($payment_id)[(string) $session['id']] ?? '');
-        [, $was_paying] = array_pad(explode(':', $was, 2), 2, '');
-        if ($payment === 'unpaid' && in_array($was_paying, ['processing', 'held', 'partially_paid'], true)) {
-            $text = sprintf(
-                /* translators: 1: Orboni session id, 2: the booking's number */
-                __('The payment that was on its way to Orboni payment page %1$s (booking #%2$s) is no longer there: it left the chain, or was never confirmed. Nothing arrived from it. The booking is released as for an unpaid page once that page has run out and no other money is on its way.', 'orboni-for-wp-travel-engine'),
-                (string) $session['id'],
-                self::code($payment_id)
-            );
-            self::note($payment_id, $text);
-            self::alert($payment_id, 'vanished:'.(string) $session['id'].':'.$was, $text);
-        }
+        self::vanished($payment_id, $session, __('The booking is released as for an unpaid page once that page has run out and no other money is on its way.', 'orboni-for-wp-travel-engine'));
 
         // The current page ran out with nothing paid, as it shows now (this page's own state not kept yet): the booking released,
         // unless money is on any of its pages. A page closed because less became due than it asked holds the booking until it
@@ -1880,6 +2153,90 @@ class Orboni_WTE_Payments
             return;
         }
         self::release($payment_id, 'expired', '', $states);
+    }
+
+    /**
+     * Another page of the booking's payment than its current one (whose
+     * state the caller judged), last read open and unpaid, that may still be
+     * paid as read now: its id, or ''. Its booking is not released while
+     * there is one. Only while the plugin holds the booking: otherwise there
+     * are no seats to keep, and nothing is asked of Orboni.
+     *
+     * - Money on it (on its way, held, part paid, paid: its webhook not
+     *   taken, or none set up) → that read applied now, as a read-back
+     *   applies it, so the booking follows it (paid, or holding its seats
+     *   while the money moves).
+     * - A coin chosen on it → read again once it should have ended, a note
+     *   saying so, once a page.
+     * - Not read (Orboni not answering, its key refused) → it counts only
+     *   while a payment could still arrive in time ({@see late()}), read
+     *   again meanwhile, a note once a page: a page that cannot be read never
+     *   holds a booking for good, and {@see release_stale()} releases it in
+     *   the end.
+     *
+     * @param  array<string, string>  $states
+     */
+    private static function coin_page($payment_id, array $states)
+    {
+        if (! self::holds($payment_id)) {
+            return '';
+        }
+        $current = self::meta($payment_id, self::META_SESSION);
+        foreach ($states as $id => $state) {
+            if ((string) $id === $current || strpos((string) $state, 'open:unpaid') !== 0 || ! in_array((string) $id, self::sessions($payment_id), true)) {
+                continue;
+            }
+            $key = Orboni_WTE_Settings::key_for_session((string) $id);
+            $session = $key !== '' ? (new Orboni_WTE_Api($key, true))->get_session((string) $id) : null;
+            if (is_wp_error($session) && Orboni_WTE_Checkout::not_found($session)) {
+                continue;
+            }
+            if (is_wp_error($session)) {
+                if (! self::late($payment_id)) {
+                    continue;
+                }
+                Orboni_WTE_Log::error(sprintf('Payment %d: session %s could not be read to see whether it is being paid: %s', (int) $payment_id, (string) $id, $session->get_error_message()));
+                self::add_check($payment_id, time() + self::CHECK_AGAIN * MINUTE_IN_SECONDS);
+                if (self::spare($payment_id, 'unread:'.$id)) {
+                    self::note($payment_id, sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('The booking keeps its seats for now: its Orboni payment page %s, still open when last read, could not be read, and a payment sent to it may still pay the booking. It is read again; the booking is released once its newest page ended over a day ago and nothing was paid.', 'orboni-for-wp-travel-engine'),
+                        (string) $id
+                    ));
+                }
+
+                return (string) $id;
+            }
+            if (! is_array($session) || ! self::belongs($payment_id, $session)) {
+                continue;
+            }
+            $payment = (string) ($session['payment_status'] ?? '');
+            if ($payment !== 'unpaid') {
+                if (in_array($payment, ['processing', 'partially_paid', 'held'], true) || self::state($session) === 'complete:paid') {
+                    // Money on it that no webhook brought yet: applied now, so the booking follows it.
+                    self::apply($payment_id, $session);
+                    self::keep_watching($payment_id, $session);
+                } else {
+                    self::add_check($payment_id, time() + self::CHECK_AGAIN * MINUTE_IN_SECONDS);
+                }
+
+                return (string) $id;
+            }
+            if (self::picking($payment_id, $session)) {
+                self::add_check($payment_id, max(time() + self::CHECK_AGAIN * MINUTE_IN_SECONDS, (int) ($session['expires_at'] ?? 0) + 2 * MINUTE_IN_SECONDS));
+                if (self::spare($payment_id, 'held:'.$id)) {
+                    self::note($payment_id, sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('The booking keeps its seats: a coin is chosen on its Orboni payment page %s, still open, and a payment sent to it still pays the booking. It is released if that page, too, ends unpaid.', 'orboni-for-wp-travel-engine'),
+                        (string) $id
+                    ));
+                }
+
+                return (string) $id;
+            }
+        }
+
+        return '';
     }
 
     /**
@@ -1962,6 +2319,11 @@ class Orboni_WTE_Payments
     {
         $states = $states ?? self::states($payment_id);
         if (self::on_its_way($payment_id, $states) || self::part_paid_closed($payment_id, $states) || self::held($payment_id, $states) || self::unfinished($payment_id) || self::released($payment_id)) {
+            return;
+        }
+        if (self::coin_page($payment_id, $states) !== '') {
+            // Another page of the payment, still open, has money on it or a coin chosen on it (or, for a while, cannot be
+            // read): the traveller may be paying it, so the booking keeps its seats until that page ends.
             return;
         }
         $booking_id = self::booking_id($payment_id);
@@ -2145,7 +2507,8 @@ class Orboni_WTE_Payments
             self::set_meta($payment_id, self::META_ACTIONS, 'ended');
             self::settle($payment_id, self::REFUSED_STEP, $session);
             self::set_meta($payment_id, self::META_AGAIN, '');
-            self::close_others($payment_id, $id);
+            // Paid all the same: its other pages are not to be paid as well.
+            self::close_paid($payment_id);
             self::touch($booking_id);
             Orboni_WTE_Log::error(sprintf('Payment %d: paid by session %s, its booking not given (%s).', $payment_id, $id, $why));
 
@@ -2229,26 +2592,339 @@ class Orboni_WTE_Payments
         self::set_meta($payment_id, self::META_AGAIN, '');
         // The payment's other pages that can still be paid, and the booking's other crypto payments, once the request ends:
         // paid by this one, their pages are closed, so nothing is paid twice.
-        self::close_others($payment_id, $id);
+        // Its other pages that nobody may be paying closed, so it cannot be paid twice.
+        self::close_paid($payment_id);
         self::touch($booking_id);
         Orboni_WTE_Log::info(sprintf('Payment %d: paid by session %s.', $payment_id, $id));
     }
 
-    /**
-     * The payment's pages but the one that paid it, closed once the request
-     * ends while they can still be paid (never one money is on its way to):
-     * a late payment on an older page, or a newer page made meanwhile.
-     */
-    private static function close_others($payment_id, $paid_by)
+    /** This request is Orboni's webhook: a paid payment's other pages are closed apart from it ({@see close_paid()}). */
+    public static function answering()
     {
-        $others = array_values(array_diff(self::sessions($payment_id), [(string) $paid_by]));
-        if ($others !== []) {
-            self::later($payment_id, sprintf(
-                /* translators: %s: Orboni checkout session id */
-                __('The payment was paid on its page %s', 'orboni-for-wp-travel-engine'),
-                (string) $paid_by
-            ), false, $others);
+        self::$answering = true;
+    }
+
+    /**
+     * A paid payment's other pages that nobody may be paying ({@see untouched()}),
+     * closed apart from the request that paid it, under the booking's lock:
+     * paid with crypto (all but the page that paid it, its booking given or
+     * its seats taken), or another way. Never a page with money on its way,
+     * a coin chosen on it, or past its time: a payment that still arrives on
+     * one of those is said ("paid as well", or "nothing is due on it from
+     * crypto"), with an email.
+     *
+     * A webhook's request asks Orboni nothing more (Orboni waits five seconds
+     * for its answer, and counts the ones it does not get): the close is kept
+     * on the payment ({@see META_CLOSE}) and done by a WP-Cron event of its
+     * own a minute later ({@see CLOSE_HOOK}), or by the payment's next
+     * read-back. Any other request closes them once its answer is sent
+     * ({@see close_at_end()}).
+     */
+    private static function close_paid($payment_id)
+    {
+        $payment_id = (int) $payment_id;
+        if ($payment_id <= 0 || self::closable($payment_id) === []) {
+            return;
         }
+        if (self::$answering) {
+            if (self::keep_close($payment_id)) {
+                self::queue_close($payment_id);
+            }
+
+            return;
+        }
+        if (! self::$closing) {
+            self::$closing = true;
+            // After WordPress has sent what the request printed (at 1).
+            add_action('shutdown', [self::class, 'close_at_end'], 1000);
+        }
+        self::$paid_closes[$payment_id] = true;
+    }
+
+    /**
+     * The payment's pages that may still be open: its newest, but for the
+     * one that paid it, the ones closed in this request, and those last read
+     * back paid or run out (final at Orboni).
+     *
+     * @return list<string>
+     */
+    private static function closable($payment_id)
+    {
+        $paid_by = self::step($payment_id)[1];
+        $states = self::states($payment_id);
+        $pages = [];
+        foreach (array_slice(self::sessions($payment_id), -self::PAGES_READ) as $id) {
+            $was = explode(':', (string) ($states[$id] ?? ''))[0];
+            if ($id !== $paid_by && ! isset(self::$closed[$id]) && $was !== 'complete' && $was !== 'expired') {
+                $pages[] = $id;
+            }
+        }
+
+        return $pages;
+    }
+
+    /**
+     * The request ends, its answer sent (where PHP's server lets the
+     * connection go before the script ends): the paid payments' other pages,
+     * each under its booking's lock. When another request holds one, the close
+     * is kept on the payment and queued ({@see queue_close()}).
+     */
+    public static function close_at_end()
+    {
+        $todo = array_keys(self::$paid_closes);
+        self::$paid_closes = [];
+        if ($todo === []) {
+            return;
+        }
+        self::let_go();
+        foreach ($todo as $payment_id) {
+            $lock = self::lock_name($payment_id);
+            if (! Orboni_WTE_Lock::take($lock)) {
+                if (self::keep_close($payment_id)) {
+                    self::queue_close($payment_id);
+                    Orboni_WTE_Log::info(sprintf('Payment %d: busy, so its other pages are closed a minute on.', $payment_id));
+                }
+
+                continue;
+            }
+            $failed = [];
+            $kept = false;
+            try {
+                $failed = self::close_what($payment_id);
+            } catch (Throwable $e) {
+                Orboni_WTE_Log::error(sprintf('Payment %d: its other pages were not closed: %s', $payment_id, $e->getMessage()));
+                $failed = ['*'];
+            }
+            try {
+                // A page Orboni could not be asked about, or would not close: kept for the payment's next read-back,
+                // under the lock still held.
+                $kept = $failed !== [] && self::keep_close($payment_id, $failed);
+            } catch (Throwable $e) {
+                Orboni_WTE_Log::error(sprintf('Payment %d: its other pages to close could not be kept: %s', (int) $payment_id, $e->getMessage()));
+            } finally {
+                Orboni_WTE_Lock::release($lock);
+            }
+            if ($kept) {
+                self::check_again($payment_id);
+            }
+        }
+    }
+
+    /**
+     * The answer sent and the connection let go before anything is asked of
+     * Orboni, where PHP's server can (WooCommerce's way, in its
+     * `close_http_connection()`): the session written, the request kept
+     * running after the browser leaves, then the server told the answer is
+     * complete, or what is printed pushed out.
+     */
+    private static function let_go()
+    {
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
+        ignore_user_abort(true);
+        if (function_exists('fastcgi_finish_request')) {
+            fastcgi_finish_request();
+        } elseif (function_exists('litespeed_finish_request')) {
+            litespeed_finish_request();
+        } else {
+            flush();
+        }
+    }
+
+    /**
+     * The close kept on the payment, so the queued event or a read-back does
+     * it; read back, and a refusal logged. With the pages a try could not
+     * read or close, whose notes are then not written again.
+     *
+     * @param  list<string>  $failed
+     * @return bool whether it was kept
+     */
+    private static function keep_close($payment_id, array $failed = [])
+    {
+        if ($failed === []) {
+            // A newer close keeps the pages an earlier try could not read or close, so their notes are not written again.
+            $failed = self::failed_before(self::meta($payment_id, self::META_CLOSE));
+        }
+        $value = time().' '.wp_generate_password(12, false).($failed !== [] ? ' '.implode(',', $failed) : '');
+        try {
+            self::set_meta($payment_id, self::META_CLOSE, $value);
+            $kept = self::meta($payment_id, self::META_CLOSE) === $value;
+        } catch (Throwable $e) {
+            $kept = false;
+        }
+        if (! $kept) {
+            Orboni_WTE_Log::error(sprintf('Payment %d: its other pages to close could not be kept, so they are left open until they run out.', $payment_id));
+        }
+
+        return $kept;
+    }
+
+    /**
+     * The event that closes what was kept, a minute on, once the request
+     * that kept it has let the booking's lock go. One still to run is
+     * enough: WP-Cron takes an event off its list before it runs it, so one
+     * running now (which may have read the payment before this close was
+     * kept) does not count. Refused, the payment's next read-back does it.
+     */
+    private static function queue_close($payment_id)
+    {
+        $payment_id = (int) $payment_id;
+        $refused = '';
+        try {
+            if (wp_next_scheduled(self::CLOSE_HOOK, [$payment_id]) === false) {
+                $queued = wp_schedule_single_event(time() + self::CLOSE_DELAY, self::CLOSE_HOOK, [$payment_id], true);
+                if ($queued !== true) {
+                    $refused = is_wp_error($queued) ? $queued->get_error_message() : 'WP-Cron did not take it';
+                }
+            }
+        } catch (Throwable $e) {
+            $refused = $e->getMessage();
+        }
+        if ($refused !== '') {
+            Orboni_WTE_Log::error(sprintf('Payment %d: the close of its other pages could not be queued, so the next read-back does it: %s', $payment_id, $refused));
+            self::check_again($payment_id);
+        }
+    }
+
+    /** WP-Cron's: the close a webhook's request (or a busy one) kept. */
+    public static function close_queued($payment_id)
+    {
+        try {
+            self::close_kept((int) $payment_id);
+        } catch (Throwable $e) {
+            Orboni_WTE_Log::error(sprintf('Payment %d: the close of its other pages failed: %s', (int) $payment_id, $e->getMessage()));
+        }
+    }
+
+    /**
+     * The close kept on the payment, done now under its booking's lock; the mark taken
+     * off once done, unless another request kept a new one meanwhile. When
+     * another request holds the booking, or a page could not be read or
+     * closed (Orboni not reached), the mark stays, with those pages, and the
+     * payment's next read-back tries again.
+     */
+    private static function close_kept($payment_id)
+    {
+        if (self::meta($payment_id, self::META_CLOSE) === '') {
+            return;
+        }
+        $lock = self::lock_name($payment_id);
+        if (! Orboni_WTE_Lock::take($lock)) {
+            self::check_again($payment_id);
+
+            return;
+        }
+        $failed = false;
+        try {
+            $kept = self::meta($payment_id, self::META_CLOSE);
+            if ($kept !== '') {
+                $left = self::close_what($payment_id, self::failed_before($kept));
+                if ($left === []) {
+                    // Only the mark read above: one another request kept meanwhile stays.
+                    delete_post_meta((int) $payment_id, self::META_CLOSE, $kept);
+                } else {
+                    if (self::meta($payment_id, self::META_CLOSE) === $kept) {
+                        self::keep_close($payment_id, $left);
+                    }
+                    $failed = true;
+                }
+            }
+        } catch (Throwable $e) {
+            $failed = true;
+            Orboni_WTE_Log::error(sprintf('Payment %d: its other pages kept to close were not closed, so they stay kept: %s', $payment_id, $e->getMessage()));
+        } finally {
+            Orboni_WTE_Lock::release($lock);
+        }
+        if ($failed) {
+            self::check_again($payment_id);
+        }
+    }
+
+    /** The pages an earlier try of a kept close could not read or close ({@see keep_close()}). @return list<string> */
+    private static function failed_before($kept)
+    {
+        $parts = explode(' ', (string) $kept, 3);
+
+        return isset($parts[2]) && $parts[2] !== '' ? explode(',', $parts[2]) : [];
+    }
+
+    /**
+     * Each of a paid payment's pages that nobody may be paying, as Orboni
+     * shows it now, closed: all but the one that paid it. A payment that
+     * waits for crypto again (its money left the chain) closes nothing: its
+     * pages are the traveller's to pay. Asked once
+     * each, with a short wait. A page that could not be read or closed gets
+     * a note, once a page and kind (`$said`: those an earlier try noted, and
+     * {@see first_time()}), and is named in the
+     * answer, so a later read-back tries it again; one whose mode's key is no
+     * longer saved is not.
+     *
+     * @param  list<string>  $said
+     * @return list<string> the pages to try again
+     */
+    private static function close_what($payment_id, array $said = [])
+    {
+        $failed = [];
+        if (! self::ours($payment_id) || self::waiting($payment_id) || self::unfinished($payment_id)) {
+            return $failed;
+        }
+        foreach (self::closable($payment_id) as $id) {
+            $key = Orboni_WTE_Settings::key_for_session($id);
+            $api = new Orboni_WTE_Api($key, true);
+            $session = $key !== '' ? $api->get_session($id) : new WP_Error('orboni_no_key', 'No secret key of the page\'s mode is saved.');
+            if (is_wp_error($session)) {
+                if ($key !== '' && ! Orboni_WTE_Checkout::not_found($session)) {
+                    $failed[] = $id;
+                }
+                if (! Orboni_WTE_Checkout::not_found($session)) {
+                    Orboni_WTE_Log::error(sprintf('Payment %d: session %s could not be read to close it: %s', $payment_id, $id, $session->get_error_message()));
+                }
+                if (! Orboni_WTE_Checkout::not_found($session) && ! in_array($id, $said, true) && self::first_time($payment_id, 'close_unread:'.$id)) {
+                    self::note($payment_id, sprintf(
+                        $key !== ''
+                            /* translators: %s: Orboni checkout session id */
+                            ? __('This booking is paid, but its Orboni payment page %s could not be read, so it was not closed yet: the next check tries again. Check it in the Orboni dashboard if it stays so.', 'orboni-for-wp-travel-engine')
+                            /* translators: %s: Orboni checkout session id */
+                            : __('This booking is paid, but its Orboni payment page %s could not be read, so it was not closed. Check it in the Orboni dashboard, and close it there unless a payment is on its way on it.', 'orboni-for-wp-travel-engine'),
+                        $id
+                    ));
+                }
+
+                continue;
+            }
+            if (! self::is_untouched($payment_id, $session)) {
+                continue;
+            }
+            $closed = $api->expire_session($id);
+            if (is_wp_error($closed)) {
+                if (! Orboni_WTE_Checkout::not_found($closed)) {
+                    $failed[] = $id;
+                    Orboni_WTE_Log::error(sprintf('Payment %d: session %s could not be closed: %s', $payment_id, $id, $closed->get_error_message()));
+                    if (! in_array($id, $said, true) && self::first_time($payment_id, 'close_failed:'.$id)) {
+                        self::note($payment_id, sprintf(
+                            /* translators: %s: Orboni checkout session id */
+                            __('This booking is paid, but its Orboni payment page %s could not be closed yet: the next check tries again. Close it in the Orboni dashboard if it stays so, unless a payment is on its way on it.', 'orboni-for-wp-travel-engine'),
+                            $id
+                        ));
+                    }
+                }
+
+                continue;
+            }
+            // Orboni answers a page it would not close as it is: only closed_at says it was.
+            if (! empty($closed['closed_at'])) {
+                self::$closed[$id] = true;
+                Orboni_WTE_Log::info(sprintf('Payment %d: paid, so session %s was closed.', $payment_id, $id));
+                self::note($payment_id, sprintf(
+                    /* translators: %s: Orboni checkout session id */
+                    __('This booking is paid, so its Orboni payment page %s, where nothing was paid and no coin was chosen, was closed: it can no longer be paid as well.', 'orboni-for-wp-travel-engine'),
+                    $id
+                ));
+            }
+        }
+
+        return $failed;
     }
 
     /**
@@ -2601,6 +3277,15 @@ class Orboni_WTE_Payments
                 self::note($payment_id, $text);
                 self::alert($payment_id, 'started:'.$round, $text);
             }
+        } else {
+            // The booking is not as this payment left it (set by hand, or never given): nothing to change on it, said all the same.
+            $text = sprintf(
+                /* translators: %s: the booking's number */
+                __('The money that paid booking #%s left the chain (a reorganisation or a double spend), so the payment was marked Failed. The booking was not changed by it (its status was set by hand since, or this payment did not give it): check it, and settle it with the customer.', 'orboni-for-wp-travel-engine'),
+                self::code($payment_id)
+            );
+            self::note($payment_id, $text);
+            self::alert($payment_id, 'reversed:'.$round, $text);
         }
 
         self::settle($payment_id, self::REVERSED_STEP, $session);
@@ -2705,11 +3390,13 @@ class Orboni_WTE_Payments
             }
 
             if ($event === self::EXTRA) {
-                self::note($payment_id, sprintf(
+                $text = sprintf(
                     /* translators: %s: the amount received in all, with its currency */
                     __('More money arrived after this booking was paid: %s received in all. Orboni does not complete a payment twice; send the difference back from your wallet if the customer asks.', 'orboni-for-wp-travel-engine'),
                     self::money($session, 'amount_received')
-                ));
+                );
+                self::note($payment_id, $text);
+                self::alert($payment_id, 'extra:'.$id.':'.self::money($session, 'amount_received'), $text);
             }
 
             return;
@@ -2727,6 +3414,13 @@ class Orboni_WTE_Payments
 
                 return;
             }
+            if ($step === self::REVERSED_STEP) {
+                // Its first payment is gone, and it was cancelled or paid another way since: not "paid as well".
+                self::left_alone($payment_id, $session);
+                self::set_state($payment_id, $session);
+
+                return;
+            }
 
             // Another of the payment's sessions paid too.
             $text = sprintf(
@@ -2739,7 +3433,79 @@ class Orboni_WTE_Payments
             self::alert($payment_id, 'twice:'.$id, $text);
             self::set_state($payment_id, $session);
             Orboni_WTE_Log::error(sprintf('Payment %d: paid twice, again by session %s.', $payment_id, $id));
+        } elseif ($new && $step === self::REVERSED_STEP && self::waiting($payment_id)) {
+            // Taken back, and waiting for its money again: its other pages count as a waiting payment's (money on its way,
+            // held or part paid said, money gone said, the booking released when its current page runs out unpaid).
+            self::note_unpaid($payment_id, $session);
+            self::set_state($payment_id, $session);
+        } elseif ($new) {
+            self::money_elsewhere($payment_id, $session);
         }
+    }
+
+    /**
+     * Money on its way, held for review, or part of a payment, on another
+     * page of a payment that no longer waits for it (a page paid it, or it
+     * was cancelled or paid another way since): a note, once a page and
+     * kind, and one email when something is to be done (held money, part of
+     * it to send back); money on its way gets a note only, and is emailed
+     * once it lands ("paid as well") or leaves the chain ({@see vanished()}).
+     * The page's state is kept, so money that later leaves the chain there is
+     * seen.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function money_elsewhere($payment_id, array $session)
+    {
+        $id = (string) $session['id'];
+        $payment = (string) ($session['payment_status'] ?? '');
+        if ($payment === 'unpaid') {
+            // What was on that page left the chain or never confirmed: said, and nothing more to look for there.
+            if (self::vanished($payment_id, $session, __('This booking no longer waits for it: nothing is to be sent back for it.', 'orboni-for-wp-travel-engine'))) {
+                self::set_state($payment_id, $session);
+            }
+
+            return;
+        }
+        if (! in_array($payment, ['processing', 'held', 'partially_paid'], true)) {
+            return;
+        }
+        // Part paid on the page while open, then when it closed, is said once: it is money to send back either way.
+        $kind = static function ($payment) {
+            return $payment === 'partially_paid' ? 'back' : $payment;
+        };
+        $was = (string) (explode(':', (string) (self::states($payment_id)[$id] ?? ''), 2)[1] ?? '');
+        $now = $kind($payment);
+        if ($kind($was) !== $now) {
+            if ($now === 'processing') {
+                $text = sprintf(
+                    /* translators: %s: Orboni checkout session id */
+                    __('A payment is on its way to Orboni payment page %s of this booking, which no longer waits for it. It is not counted for this booking: once it is final, a note here says so.', 'orboni-for-wp-travel-engine'),
+                    $id
+                );
+            } elseif ($now === 'held') {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the amount received, with its currency */
+                    __('Money arrived on Orboni payment page %1$s of this booking, which no longer waits for it: %2$s, held for your review in the Orboni dashboard. Decide there, and send it back to the customer from your wallet if they paid twice.', 'orboni-for-wp-travel-engine'),
+                    $id,
+                    self::money($session, 'amount_received')
+                );
+            } else {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the amount received, 3: the amount the page asked, each with its currency */
+                    __('Part of a payment arrived on Orboni payment page %1$s of this booking, which no longer waits for it: %2$s of %3$s. It is not counted for this booking: send it back to the customer from your wallet.', 'orboni-for-wp-travel-engine'),
+                    $id,
+                    self::money($session, 'amount_received'),
+                    self::money($session, 'amount_due')
+                );
+            }
+            self::note($payment_id, $text);
+            Orboni_WTE_Log::error(sprintf('Payment %d: money %s on session %s of a booking that no longer waits for it.', (int) $payment_id, $payment, $id));
+            if ($now !== 'processing') {
+                self::alert($payment_id, 'elsewhere:'.$id.':'.$now, $text);
+            }
+        }
+        self::set_state($payment_id, $session);
     }
 
     /**

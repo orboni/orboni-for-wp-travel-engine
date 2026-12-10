@@ -227,21 +227,44 @@ class Orboni_WTE_Plugin
         if ($secret !== '') {
             $api = new Orboni_WTE_Api($secret);
             [$result, $session] = Orboni_WTE_Payments::sync($payment_id, $id);
-            if ($action === 'cancel' && $result === 'applied' && Orboni_WTE_Payments::belongs($payment_id, $session) && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid') {
-                // Left with nothing paid on it: closed, so nothing arrives on it later.
+            if ($action === 'cancel' && $result === 'applied' && Orboni_WTE_Payments::picking($payment_id, $session)) {
+                // An address was shown: the customer may have sent to it from an exchange. Left open, its booking holding its
+                // seats; said once, under the booking's lock (its notes are one list).
+                $lock = Orboni_WTE_Payments::lock_name($payment_id);
+                if (Orboni_WTE_Lock::take($lock)) {
+                    try {
+                        if (Orboni_WTE_Payments::spare($payment_id, $id)) {
+                            Orboni_WTE_Payments::note($payment_id, sprintf(
+                                /* translators: %s: Orboni checkout session id */
+                                __('The customer went back from the Orboni payment page %s after choosing a coin on it, so it was left open, the booking holding its seats: they may have sent the payment from an exchange. A payment that arrives on it still pays this booking.', 'orboni-for-wp-travel-engine'),
+                                $id
+                            ));
+                        }
+                    } finally {
+                        Orboni_WTE_Lock::release($lock);
+                    }
+                }
+                self::say($payment_id, 'left_open', self::back_to($payment_id, $session));
+            } elseif ($action === 'cancel' && $result === 'applied' && Orboni_WTE_Payments::is_untouched($payment_id, $session)) {
+                // Left with nothing paid on it and nobody paying it: closed, so nothing arrives on it later.
                 $closed = $api->expire_session($id);
                 if (is_wp_error($closed)) {
                     Orboni_WTE_Log::error(sprintf('Payment %d: the customer went back, but session %s could not be closed: %s', $payment_id, $id, $closed->get_error_message()));
                 } else {
                     Orboni_WTE_Payments::closed_now($id);
-                    if (! empty($closed['closed_at']) && ($closed['payment_status'] ?? '') === 'unpaid') {
-                        Orboni_WTE_Payments::note($payment_id, __('The customer left the Orboni payment page by its back link; the page was closed.', 'orboni-for-wp-travel-engine'));
-                    }
-                    // Paid in the meantime, it is answered as it is: the payment follows that.
-                    [$result, $read] = Orboni_WTE_Payments::sync($payment_id, $id);
+                    // Paid in the meantime, it is answered as it is: the payment follows that. Its note written under the lock.
+                    [$result, $read] = Orboni_WTE_Payments::sync($payment_id, $id, '', '', ! empty($closed['closed_at']) && ($closed['payment_status'] ?? '') === 'unpaid'
+                        ? __('The customer left the Orboni payment page by its back link; the page was closed.', 'orboni-for-wp-travel-engine') : '');
                     $session = is_array($read) ? $read : $closed;
                     if (! empty($closed['closed_at']) && ($session['payment_status'] ?? '') === 'unpaid') {
-                        self::say($payment_id, 'left');
+                        // Released only when it was the page the booking waited on; another page that may still be paid keeps it
+                        // held, as just applied. Not applied (another request has the payment, Orboni not read): nothing said
+                        // of the booking, which the next read releases or keeps.
+                        if ($result !== 'applied') {
+                            self::say($payment_id, 'checking');
+                        } else {
+                            self::say($payment_id, ! Orboni_WTE_Payments::released($payment_id) && Orboni_WTE_Payments::holds($payment_id) ? 'left_kept' : 'left');
+                        }
                     }
                 }
             }
@@ -250,14 +273,22 @@ class Orboni_WTE_Plugin
                 $read = $api->get_session($id);
                 $result = is_wp_error($read) && Orboni_WTE_Checkout::not_found($read) ? 'gone' : $result;
                 $session = is_wp_error($read) ? null : $read;
+                if ($action === 'cancel' && Orboni_WTE_Payments::picking($payment_id, $session)) {
+                    self::say($payment_id, 'left_open', self::back_to($payment_id, $session));
+                }
+            }
+            if ($action === 'cancel' && is_array($session) && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid'
+                && ! Orboni_WTE_Payments::picking($payment_id, $session) && ! Orboni_WTE_Payments::is_untouched($payment_id, $session)) {
+                // Gone back from a page still open past its time: neither cancelled nor kept for a coin.
+                self::say($payment_id, 'unfinished');
             }
         }
 
         $state = self::state($payment_id);
-        // A page paid in full and not recorded yet (the webhook has the payment, a step of it failed) is on its way,
-        // never "does not cover": that is said only once the payment's own record says so.
+        // On its way only for a page that pays the payment as it is now (paid in full and not recorded yet: the webhook has
+        // the payment, a step of it failed); one paid in full that does not, "does not cover".
         if (in_array($state, ['open', 'expired'], true) && is_array($session) && Orboni_WTE_Checkout::money_moving($session)) {
-            self::say($payment_id, ($session['payment_status'] ?? '') === 'held' ? 'held' : 'moving');
+            self::say($payment_id, Orboni_WTE_Checkout::arrived($payment_id, $session));
         } elseif ($state === 'open' && $action === 'return' && Orboni_WTE_Checkout::reusable($session) && (string) $session['id'] === $id) {
             // Still open: the page they came from, never another.
             Orboni_WTE_Checkout::redirect_to((string) $session['url']);
@@ -275,7 +306,12 @@ class Orboni_WTE_Plugin
     {
         $lock = Orboni_WTE_Payments::lock_name($payment_id);
         if (! Orboni_WTE_Lock::take($lock)) {
-            self::say($payment_id, 'checking');
+            // Another request records the payment now: its current page read only, to say what it shows.
+            $current = Orboni_WTE_Payments::meta($payment_id, Orboni_WTE_Payments::META_SESSION);
+            $key = $current !== '' ? Orboni_WTE_Settings::key_for_session($current) : '';
+            $session = $key !== '' ? (new Orboni_WTE_Api($key))->get_session($current) : null;
+            self::say($payment_id, is_array($session) && Orboni_WTE_Payments::belongs($payment_id, $session) && Orboni_WTE_Checkout::money_moving($session)
+                ? Orboni_WTE_Checkout::arrived($payment_id, $session) : 'checking');
         } else {
             try {
                 // A new page counts toward the visitor's limit; the open one reused does not.
@@ -335,10 +371,26 @@ class Orboni_WTE_Plugin
         return $given !== '' && hash_equals(self::mine_token($payment_id), $given);
     }
 
-    /** A line for the box the next time it shows (the booking's thank-you page, loaded next), once. */
-    public static function say($payment_id, $what)
+    /** A line for the box the next time it shows (the booking's thank-you page, loaded next), once; `$link`, where its "Pay with crypto" goes instead. */
+    public static function say($payment_id, $what, $link = '')
     {
-        set_transient('orboni_wte_say_'.(int) $payment_id, (string) $what, self::SAY_SECONDS);
+        set_transient('orboni_wte_say_'.(int) $payment_id, (string) $what.($link !== '' ? '|'.$link : ''), self::SAY_SECONDS);
+    }
+
+    /**
+     * The way back to a page left open for the coin chosen on it: the
+     * payment's "Pay with crypto" link, which opens it again, when it is the
+     * payment's current page; the page itself when it is an older one.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function back_to($payment_id, array $session)
+    {
+        if ((string) $session['id'] !== Orboni_WTE_Payments::meta($payment_id, Orboni_WTE_Payments::META_SESSION) && is_string($session['url'] ?? null)) {
+            return (string) $session['url'];
+        }
+
+        return '';
     }
 
     public static function on_its_way()
@@ -396,6 +448,7 @@ class Orboni_WTE_Plugin
         if ($said !== '') {
             delete_transient('orboni_wte_say_'.(int) $payment_id);
         }
+        [$said, $link] = array_pad(explode('|', $said, 2), 2, '');
         $texts = [
             'paid' => __('Your payment is complete, and your booking is confirmed. Thank you.', 'orboni-for-wp-travel-engine'),
             'moving' => self::on_its_way(),
@@ -403,6 +456,9 @@ class Orboni_WTE_Plugin
             'expired' => __('The payment page closed before a payment arrived, so your booking was released and its seats are free again. Pay with crypto to book the same seats again while they are still free.', 'orboni-for-wp-travel-engine'),
             'elsewhere' => __('This booking was paid another way. Thank you.', 'orboni-for-wp-travel-engine'),
             'left' => __('The crypto payment was cancelled, and your booking released. Pay with crypto to book the same seats again while they are still free.', 'orboni-for-wp-travel-engine'),
+            'left_kept' => __('The payment page you left was closed. Your booking holds its seats while you pay: pay with crypto here.', 'orboni-for-wp-travel-engine'),
+            'left_open' => __('The payment page was left open, since a coin was chosen on it, and your booking keeps its seats: a payment sent to it still confirms your booking. To go back to it, pay with crypto here.', 'orboni-for-wp-travel-engine'),
+            'unfinished' => __('You left the payment page before paying. Your booking holds its seats while you pay: pay with crypto here.', 'orboni-for-wp-travel-engine'),
             'checking' => __('Your payment could not be checked just now. If you paid, your booking is confirmed by itself once the payment is confirmed; you can close this page.', 'orboni-for-wp-travel-engine'),
             'closed' => __('This booking is no longer waiting for a crypto payment.', 'orboni-for-wp-travel-engine'),
         ];
@@ -413,13 +469,13 @@ class Orboni_WTE_Plugin
         }
         $text = $texts[$what] ?? Orboni_WTE_Checkout::refusal($what, Orboni_WTE_Payments::currency($payment_id));
         // Never after "no longer available" or "book again": "Pay with crypto" would only say it again.
-        $payable = in_array($state, ['open', 'expired'], true) && ! in_array($what, ['moving', 'held', 'checking', 'taken', 'past', 'cancelled'], true);
-        $good = in_array($what, ['paid', 'moving', 'held', 'open', 'elsewhere', 'checking', 'waiting'], true);
+        $payable = in_array($state, ['open', 'expired'], true) && ! in_array($what, ['moving', 'held', 'checking', 'taken', 'past', 'cancelled', 'settle', 'part_paid'], true);
+        $good = in_array($what, ['paid', 'moving', 'held', 'open', 'elsewhere', 'checking', 'waiting', 'left_open'], true);
 
         $html = '<div class="orboni-wte-status orboni-wte-status-'.esc_attr($what).($good ? ' is-good' : ' is-bad').'" role="status" style="margin:0 0 24px;padding:16px 20px;border-radius:8px;border:1px solid '.($good ? '#b7dfc3;background:#f1faf3' : '#f0c3c3;background:#fdf3f3').';">';
         $html .= '<p style="margin:0;">'.esc_html($text).'</p>';
         if ($payable) {
-            $html .= '<p style="margin:12px 0 0;"><a class="wpte-checkout__form-submit-button orboni-wte-pay-link" href="'.esc_url(self::pay_url($payment_id)).'">'.esc_html__('Pay with crypto', 'orboni-for-wp-travel-engine').'</a></p>';
+            $html .= '<p style="margin:12px 0 0;"><a class="wpte-checkout__form-submit-button orboni-wte-pay-link" href="'.esc_url($what === 'left_open' && $link !== '' ? $link : self::pay_url($payment_id)).'">'.esc_html__('Pay with crypto', 'orboni-for-wp-travel-engine').'</a></p>';
         }
 
         return $html.'</div>';

@@ -103,6 +103,8 @@ class Orboni_WTE_Webhook
         // What the site prints while the booking changes is held back: it would go out
         // before this answer's status, and a 503 sent as a 200 is a retry lost.
         ob_start();
+        // A paid payment's other pages are closed apart from this request: Orboni waits five seconds for its answer.
+        Orboni_WTE_Payments::answering();
         try {
             [$result] = Orboni_WTE_Payments::sync($payment_id, $id, $type, (string) ($event['id'] ?? ''));
         } finally {
