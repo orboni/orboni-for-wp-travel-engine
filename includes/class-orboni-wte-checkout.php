@@ -41,7 +41,7 @@ class Orboni_WTE_Checkout
 
     /** The codes {@see refusal()} says on the checkout. */
     private const CHECKOUT_CODES = ['unavailable', 'currency', 'minimum_usd', 'minimum', 'amount', 'busy', 'open', 'closed', 'taken', 'past', 'cancelled', 'waiting',
-        'paid', 'moving', 'held', 'part_paid', 'settle', 'refused_taken', 'refused_past', 'refused_cancelled'];
+        'paid', 'moving', 'held', 'part_paid', 'reversed_part', 'settle', 'refused_taken', 'refused_past', 'refused_cancelled', 'passed'];
 
     /** @var array{0: int, 1: int} the booking (and its payment) the checkout sent now takes up again after crypto released it: Pending again once WP Travel Engine has saved it */
     private static $reopen = [0, 0];
@@ -89,6 +89,10 @@ class Orboni_WTE_Checkout
             $why = self::settled($payment_id);
             if ($why !== '') {
                 self::send_to($payment_id, $why);
+            }
+            if ($method === Orboni_WTE_Settings::GATEWAY && Orboni_WTE_Payments::passed($payment_id)) {
+                // Its booking was left to another payment that is still pending: no crypto page beside it.
+                self::send_to($payment_id, 'passed');
             }
             $booking_id = Orboni_WTE_Payments::booking_id($payment_id);
             if ($booking_id > 0 && in_array(Orboni_WTE_Payments::booking_status($booking_id), [Orboni_WTE_Payments::CANCELED, 'refunded'], true)) {
@@ -267,6 +271,9 @@ class Orboni_WTE_Checkout
         if (Orboni_WTE_Payments::held($payment_id)) {
             return 'held';
         }
+        if (Orboni_WTE_Payments::reversed_part($payment_id)) {
+            return 'reversed_part';
+        }
         if (Orboni_WTE_Payments::part_paid_closed($payment_id)) {
             return 'part_paid';
         }
@@ -339,7 +346,7 @@ class Orboni_WTE_Checkout
             self::redirect_to($result);
         }
         $code = $result->get_error_code();
-        if (in_array($code, ['paid', 'moving', 'held', 'part_paid', 'settle', 'refused_taken', 'refused_past', 'refused_cancelled'], true)) {
+        if (in_array($code, ['paid', 'moving', 'held', 'part_paid', 'reversed_part', 'settle', 'refused_taken', 'refused_past', 'refused_cancelled'], true)) {
             self::send_to($payment_id, $code);
         }
         self::back_to_checkout(in_array($code, self::CHECKOUT_CODES, true) ? $code : 'unavailable');
@@ -401,13 +408,15 @@ class Orboni_WTE_Checkout
         } elseif ($currency === 'USD' && $amount < Orboni_WTE_Settings::MIN_CENTS) {
             $why = 'minimum_usd';
         }
-        // Released when its page ran out, and sent again: only while its seats are still free, and within the visitor's holds.
+        // Released when its page ran out, and sent again: only while its seats are still free, and within the visitor's holds;
+        // so is one left to another payment that is no longer pending.
         $released = Orboni_WTE_Payments::released($payment_id);
+        $take_back = ! $fresh && ! $due_payment && self::takes_back($payment_id);
         if ($why === '' && $released) {
             $why = Orboni_WTE_Payments::unavailable($booking_id);
-            if ($why === '' && self::open_holds($payment_id) >= self::limits()['open']) {
-                $why = 'open';
-            }
+        }
+        if ($why === '' && ($released || $take_back) && self::open_holds($payment_id) >= self::limits()['open']) {
+            $why = 'open';
         }
         if ($why !== '') {
             return self::fail($payment_id, $why);
@@ -417,7 +426,7 @@ class Orboni_WTE_Checkout
         if (is_wp_error($page)) {
             return self::fail($payment_id, $page->get_error_code());
         }
-        if (! $due_payment && (Orboni_WTE_Payments::holds($payment_id) || $released)) {
+        if (! $due_payment && (Orboni_WTE_Payments::holds($payment_id) || $released || $take_back)) {
             // As WP Travel Engine's own gateways mark a booking whose payment is still to come: Pending, holding its seats.
             self::hold($payment_id, $charge, $released);
             if ($released && ! Orboni_WTE_Payments::holds($payment_id)) {
@@ -501,6 +510,19 @@ class Orboni_WTE_Checkout
     }
 
     /**
+     * The payment's booking was left to another of its payments that was
+     * pending then ({@see Orboni_WTE_Payments::release()}, `passed`), that
+     * one is no longer pending, and the booking is still Pending: this
+     * payment holds it again once its page is made, so the booking is
+     * released when that page runs out unpaid.
+     */
+    private static function takes_back($payment_id)
+    {
+        return Orboni_WTE_Payments::mark($payment_id) === 'passed' && ! Orboni_WTE_Payments::passed($payment_id)
+            && Orboni_WTE_Payments::booking_status(Orboni_WTE_Payments::booking_id($payment_id)) === Orboni_WTE_Payments::PENDING;
+    }
+
+    /**
      * The booking waiting as Pending for this payment, holding its seats: as
      * WP Travel Engine's own gateways mark one (`sync_payment_pending_metas()`),
      * and its seats counted again when it was released before.
@@ -548,6 +570,11 @@ class Orboni_WTE_Checkout
         if (! Orboni_WTE_Payments::waiting($payment_id)) {
             return self::refused(Orboni_WTE_Payments::due_minor($payment_id) <= 0 && Orboni_WTE_Payments::booking($payment_id) ? 'elsewhere' : 'closed');
         }
+        if (Orboni_WTE_Payments::passed($payment_id)) {
+            // Its booking was left to another payment that is still pending: never a second payment of the same money.
+            return self::refused('passed');
+        }
+        $take_back = self::takes_back($payment_id);
 
         $currency = Orboni_WTE_Payments::currency($payment_id);
         if (! Orboni_WTE_Settings::supports_currency($currency)) {
@@ -573,9 +600,9 @@ class Orboni_WTE_Checkout
             if ($why !== '') {
                 return self::refused($why);
             }
-            if (self::open_holds($payment_id) >= self::limits()['open']) {
-                return self::refused('open');
-            }
+        }
+        if (($released || $take_back) && self::open_holds($payment_id) >= self::limits()['open']) {
+            return self::refused('open');
         }
 
         // Opened again while money for it is on its way, or paid meanwhile on the page open before: the payment follows
@@ -620,10 +647,16 @@ class Orboni_WTE_Checkout
 
                     return self::refused('taken');
                 }
-            } elseif ($payment && $payment->get_payment_status() === 'failed') {
-                // A payment of the rest whose page ran out: waiting for its money again.
-                Orboni_WTE_Payments::set_meta($payment_id, Orboni_WTE_Payments::META_FAILED, '');
-                $payment->sync_metas(['_prev_payment_status' => 'failed', 'payment_status' => 'pending']);
+            } else {
+                if ($payment && $payment->get_payment_status() === 'failed') {
+                    // A payment of the rest whose page ran out: waiting for its money again.
+                    Orboni_WTE_Payments::set_meta($payment_id, Orboni_WTE_Payments::META_FAILED, '');
+                    $payment->sync_metas(['_prev_payment_status' => 'failed', 'payment_status' => 'pending']);
+                }
+                if ($take_back) {
+                    // Pending already, its seats counted: only marked as held by this payment.
+                    Orboni_WTE_Payments::hold_booking($payment_id, static function () {});
+                }
             }
         }
 
@@ -659,7 +692,9 @@ class Orboni_WTE_Checkout
 
     /**
      * Money arrived, or is on its way, on this session: a payment the record
-     * follows. Part of the amount on a page that closed is not one.
+     * follows. Part of the amount is one only while its page is open (as
+     * {@see Orboni_WTE_Payments::moving()} counts it): on a page that closed,
+     * or one Orboni left part paid after money left the chain, it is not.
      *
      * @param  array<string, mixed>  $session
      */
@@ -668,7 +703,7 @@ class Orboni_WTE_Checkout
         $payment = (string) ($session['payment_status'] ?? '');
 
         return in_array($payment, ['paid', 'processing', 'held'], true)
-            || ($payment === 'partially_paid' && ($session['status'] ?? '') !== 'expired');
+            || ($payment === 'partially_paid' && ($session['status'] ?? '') === 'open');
     }
 
     /**
@@ -1166,16 +1201,25 @@ class Orboni_WTE_Checkout
     {
         switch ($code) {
             case 'paid':
-                return __('This booking is paid. Thank you.', 'orboni-for-wp-travel-engine');
+                // A deposit's payment complete leaves the rest of its booking due.
+                return __('Your payment is complete. Thank you.', 'orboni-for-wp-travel-engine');
 
             case 'moving':
-                return Orboni_WTE_Plugin::on_its_way();
+                // Said on the checkout, where the payment may hold its booking or not (the rest of a booking): the
+                // booking's thank-you page says which ({@see Orboni_WTE_Plugin::status_box()}).
+                return __('Your payment is on its way, and is recorded on your booking automatically as soon as the network confirms the transfer; you can close this page.', 'orboni-for-wp-travel-engine');
 
             case 'held':
-                return __('Your payment arrived, and waits for us to check it before your booking is confirmed. There is no need to pay again; please contact us if you have a question about it.', 'orboni-for-wp-travel-engine');
+                return __('Your payment arrived, and waits for us to check it before it is recorded on your booking. There is no need to pay again; please contact us if you have a question about it.', 'orboni-for-wp-travel-engine');
 
             case 'part_paid':
                 return __('Part of your payment arrived before the payment page closed. Please contact us about it before paying again: what you sent is not lost.', 'orboni-for-wp-travel-engine');
+
+            case 'passed':
+                return __('Another payment of this booking is pending now. Please contact us before paying this one with crypto.', 'orboni-for-wp-travel-engine');
+
+            case 'reversed_part':
+                return __('Part of your payment was reversed on the network, so it no longer pays this booking. Please contact us about what arrived before paying again: it is not lost.', 'orboni-for-wp-travel-engine');
 
             case 'settle':
                 return __('Your payment arrived, but it does not cover what is due on this booking now. Please contact us about it before paying again: what you sent is not lost.', 'orboni-for-wp-travel-engine');
@@ -1230,7 +1274,7 @@ class Orboni_WTE_Checkout
                 return __('Too many crypto payments from your connection just now. Please wait a few minutes and try again.', 'orboni-for-wp-travel-engine');
 
             case 'open':
-                return __('You already have crypto bookings waiting for payment. Please pay one of them, or wait until its payment page runs out, before booking another with crypto.', 'orboni-for-wp-travel-engine');
+                return __('You already have crypto bookings waiting for payment. Please pay one of them, or wait until its payment page runs out, before paying for another booking with crypto.', 'orboni-for-wp-travel-engine');
         }
 
         return __('Crypto payments are not available right now. Please try again in a minute, or choose another payment method.', 'orboni-for-wp-travel-engine');

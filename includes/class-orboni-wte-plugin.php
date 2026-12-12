@@ -101,8 +101,14 @@ class Orboni_WTE_Plugin
             .esc_html(Orboni_WTE_Checkout::refusal($code, Orboni_WTE_Settings::currency())).'</div>';
     }
 
+    /** What happens next with crypto: a new booking is saved and holds its seats; a payment of the rest of a booking (WP Travel Engine's due-payment link) is recorded on it. */
     public static function method_text()
     {
+        global $wte_cart;
+        if (is_object($wte_cart) && method_exists($wte_cart, 'get_booking_ref') && $wte_cart->get_booking_ref()) {
+            return __('When you confirm, you pay what is due in crypto on Orboni\'s payment page: USDT, USDC, BTC, ETH and more, sent from your own wallet. The payment is recorded on your booking as soon as it arrives.', 'orboni-for-wp-travel-engine');
+        }
+
         return __('When you confirm, your booking is saved and holds its seats while you pay in crypto on Orboni\'s payment page: USDT, USDC, BTC, ETH and more, sent from your own wallet. Your booking is confirmed as soon as the payment arrives.', 'orboni-for-wp-travel-engine');
     }
 
@@ -258,12 +264,15 @@ class Orboni_WTE_Plugin
                     $session = is_array($read) ? $read : $closed;
                     if (! empty($closed['closed_at']) && ($session['payment_status'] ?? '') === 'unpaid') {
                         // Released only when it was the page the booking waited on; another page that may still be paid keeps it
-                        // held, as just applied. Not applied (another request has the payment, Orboni not read): nothing said
-                        // of the booking, which the next read releases or keeps.
+                        // held, as just applied; a payment that does not hold its booking (the rest of a booking, a booking
+                        // another payment holds or one set by hand) leaves it as it is. Not applied (another request has the
+                        // payment, Orboni not read): nothing said of the booking, which the next read releases or keeps.
                         if ($result !== 'applied') {
                             self::say($payment_id, 'checking');
+                        } elseif (Orboni_WTE_Payments::released($payment_id)) {
+                            self::say($payment_id, 'left');
                         } else {
-                            self::say($payment_id, ! Orboni_WTE_Payments::released($payment_id) && Orboni_WTE_Payments::holds($payment_id) ? 'left_kept' : 'left');
+                            self::say($payment_id, Orboni_WTE_Payments::holds($payment_id) ? 'left_kept' : 'left_due');
                         }
                     }
                 }
@@ -393,13 +402,9 @@ class Orboni_WTE_Plugin
         return '';
     }
 
-    public static function on_its_way()
-    {
-        return __('Your payment is on its way. Your booking keeps its seats, and is confirmed by itself as soon as the network confirms the transfer; you can close this page.', 'orboni-for-wp-travel-engine');
-    }
-
     /**
      * Where the payment is, for the customer: `paid`, `moving`, `held`,
+     * `reversed_part` (part of the money that paid it left the chain),
      * `part_paid`, `settle`, `refused_taken`, `refused_past`,
      * `refused_cancelled`, `open` (waiting, its page can be paid), `expired`
      * (its page ran out and its booking was let go), `elsewhere` (paid
@@ -418,6 +423,10 @@ class Orboni_WTE_Plugin
         }
         if (Orboni_WTE_Payments::held($payment_id)) {
             return 'held';
+        }
+        if (Orboni_WTE_Payments::reversed_part($payment_id)) {
+            // Part of the money that paid it left the chain: never "part of your payment arrived before the page closed".
+            return 'reversed_part';
         }
         if (Orboni_WTE_Payments::part_paid_closed($payment_id)) {
             return 'part_paid';
@@ -449,27 +458,69 @@ class Orboni_WTE_Plugin
             delete_transient('orboni_wte_say_'.(int) $payment_id);
         }
         [$said, $link] = array_pad(explode('|', $said, 2), 2, '');
+        $status = Orboni_WTE_Payments::booking_status(Orboni_WTE_Payments::booking_id($payment_id));
+        $paid = __('Your payment is complete, and your booking is confirmed. Thank you.', 'orboni-for-wp-travel-engine');
+        if ($status === Orboni_WTE_Payments::CANCELED) {
+            // Paid, then cancelled by the site.
+            $paid = __('This booking was cancelled after your payment. Please contact us about it.', 'orboni-for-wp-travel-engine');
+        } elseif ($status === 'refunded') {
+            $paid = __('This booking was refunded after your payment. Please contact us if you have a question about it.', 'orboni-for-wp-travel-engine');
+        }
         $texts = [
-            'paid' => __('Your payment is complete, and your booking is confirmed. Thank you.', 'orboni-for-wp-travel-engine'),
-            'moving' => self::on_its_way(),
-            'open' => __('Your booking holds its seats while you pay. Pay in crypto on Orboni\'s payment page to confirm it.', 'orboni-for-wp-travel-engine'),
-            'expired' => __('The payment page closed before a payment arrived, so your booking was released and its seats are free again. Pay with crypto to book the same seats again while they are still free.', 'orboni-for-wp-travel-engine'),
+            'paid' => $paid,
             'elsewhere' => __('This booking was paid another way. Thank you.', 'orboni-for-wp-travel-engine'),
             'left' => __('The crypto payment was cancelled, and your booking released. Pay with crypto to book the same seats again while they are still free.', 'orboni-for-wp-travel-engine'),
             'left_kept' => __('The payment page you left was closed. Your booking holds its seats while you pay: pay with crypto here.', 'orboni-for-wp-travel-engine'),
-            'left_open' => __('The payment page was left open, since a coin was chosen on it, and your booking keeps its seats: a payment sent to it still confirms your booking. To go back to it, pay with crypto here.', 'orboni-for-wp-travel-engine'),
-            'unfinished' => __('You left the payment page before paying. Your booking holds its seats while you pay: pay with crypto here.', 'orboni-for-wp-travel-engine'),
-            'checking' => __('Your payment could not be checked just now. If you paid, your booking is confirmed by itself once the payment is confirmed; you can close this page.', 'orboni-for-wp-travel-engine'),
+            'left_due' => __('The payment page you left was closed, and nothing was paid on it. This payment is still due, and your booking is unchanged: pay with crypto here.', 'orboni-for-wp-travel-engine'),
+            'reversed_part' => Orboni_WTE_Payments::released($payment_id)
+                ? __('Part of your payment was reversed on the network, so your booking was cancelled. Please contact us about what arrived before paying again: it is not lost.', 'orboni-for-wp-travel-engine')
+                : (Orboni_WTE_Payments::due_minor($payment_id) > 0
+                    ? __('Part of your payment was reversed on the network, so it no longer pays your booking. Please contact us about what arrived before paying again: it is not lost.', 'orboni-for-wp-travel-engine')
+                    // Paid another way since: nothing is due, what arrived is still to settle.
+                    : __('Part of your payment was reversed on the network, and your booking was paid another way since. Please contact us about what arrived: it is not lost.', 'orboni-for-wp-travel-engine')),
             'closed' => __('This booking is no longer waiting for a crypto payment.', 'orboni-for-wp-travel-engine'),
         ];
+        if (Orboni_WTE_Payments::holds($payment_id)) {
+            // The booking waits as Pending for this payment, holding its seats.
+            $texts += [
+                'moving' => __('Your payment is on its way. Your booking keeps its seats, and is confirmed automatically as soon as the network confirms the transfer; you can close this page.', 'orboni-for-wp-travel-engine'),
+                'held' => __('Your payment arrived, and waits for us to check it before your booking is confirmed. There is no need to pay again; please contact us if you have a question about it.', 'orboni-for-wp-travel-engine'),
+                'open' => __('Your booking holds its seats while you pay. Pay in crypto on Orboni\'s payment page to confirm it.', 'orboni-for-wp-travel-engine'),
+                'left_open' => __('The payment page was left open, since a coin was chosen on it, and your booking keeps its seats: a payment sent to it still confirms your booking. To go back to it, pay with crypto here.', 'orboni-for-wp-travel-engine'),
+                'unfinished' => __('You left the payment page before paying. Your booking holds its seats while you pay: pay with crypto here.', 'orboni-for-wp-travel-engine'),
+                'checking' => __('Your payment could not be checked just now. If you paid, your booking is confirmed automatically once the payment is confirmed; you can close this page.', 'orboni-for-wp-travel-engine'),
+            ];
+        } else {
+            // A payment that does not hold its booking (the rest of a booking, a booking another payment holds or one set
+            // by hand, one a reversal left as it was), or one whose booking was released: the booking is unchanged by it,
+            // and the payment pays what is due.
+            $texts += [
+                'moving' => __('Your payment is on its way, and is recorded on your booking automatically as soon as the network confirms the transfer; you can close this page.', 'orboni-for-wp-travel-engine'),
+                'held' => __('Your payment arrived, and waits for us to check it before it is recorded on your booking. There is no need to pay again; please contact us if you have a question about it.', 'orboni-for-wp-travel-engine'),
+                'open' => Orboni_WTE_Payments::reversed($payment_id)
+                    ? __('Your payment was reversed on the network, so it is due again. Pay it in crypto on Orboni\'s payment page; your booking is unchanged meanwhile.', 'orboni-for-wp-travel-engine')
+                    : __('This payment is still due. Pay it in crypto on Orboni\'s payment page; your booking is unchanged meanwhile.', 'orboni-for-wp-travel-engine'),
+                'left_open' => __('The payment page was left open, since a coin was chosen on it: a payment sent to it still pays what is due. To go back to it, pay with crypto here.', 'orboni-for-wp-travel-engine'),
+                'unfinished' => __('You left the payment page before paying. This payment is still due: pay with crypto here.', 'orboni-for-wp-travel-engine'),
+                'checking' => __('Your payment could not be checked just now. If you paid, it is recorded on your booking automatically once it is confirmed; you can close this page.', 'orboni-for-wp-travel-engine'),
+            ];
+        }
+        // Released by this plugin: its page ran out, or the money that paid it left the chain.
+        $texts['expired'] = Orboni_WTE_Payments::meta($payment_id, Orboni_WTE_Payments::META_CLOSED) === 'reversed'
+            ? __('Your payment was reversed on the network, so your booking was cancelled and its seats are free again. Pay with crypto to book the same seats again while they are still free.', 'orboni-for-wp-travel-engine')
+            : __('The payment page closed before a payment arrived, so your booking was released and its seats are free again. Pay with crypto to book the same seats again while they are still free.', 'orboni-for-wp-travel-engine');
         $what = $state;
         // A line for this view only: what the customer just did, while the payment's own record says nothing more.
         if ($said !== '' && (in_array($state, ['open', 'expired'], true) || ($state === 'closed' && $said === 'cancelled'))) {
             $what = $said;
         }
+        if ($state === 'open' && in_array($what, ['open', 'left_due', 'unfinished'], true) && Orboni_WTE_Payments::passed($payment_id)) {
+            // Its booking was left to another payment that is still pending: never an invitation to pay the same money twice.
+            $what = 'passed';
+        }
         $text = $texts[$what] ?? Orboni_WTE_Checkout::refusal($what, Orboni_WTE_Payments::currency($payment_id));
         // Never after "no longer available" or "book again": "Pay with crypto" would only say it again.
-        $payable = in_array($state, ['open', 'expired'], true) && ! in_array($what, ['moving', 'held', 'checking', 'taken', 'past', 'cancelled', 'settle', 'part_paid'], true);
+        $payable = in_array($state, ['open', 'expired'], true) && ! in_array($what, ['moving', 'held', 'checking', 'taken', 'past', 'cancelled', 'settle', 'part_paid', 'passed'], true);
         $good = in_array($what, ['paid', 'moving', 'held', 'open', 'elsewhere', 'checking', 'waiting', 'left_open'], true);
 
         $html = '<div class="orboni-wte-status orboni-wte-status-'.esc_attr($what).($good ? ' is-good' : ' is-bad').'" role="status" style="margin:0 0 24px;padding:16px 20px;border-radius:8px;border:1px solid '.($good ? '#b7dfc3;background:#f1faf3' : '#f0c3c3;background:#fdf3f3').';">';
@@ -528,8 +579,11 @@ class Orboni_WTE_Plugin
     }
 
     /**
-     * The thank-you page's heading ("Booking Confirmed") for a crypto booking
-     * not paid yet: it is not confirmed until the money arrives.
+     * The thank-you page's heading ("Booking Confirmed") while a crypto
+     * payment is not paid yet: a booking it holds is not confirmed until the
+     * money arrives; one it does not hold is said no more of than that the
+     * payment is not complete. A booking the site cancelled or refunded after
+     * it was paid is not called confirmed either.
      *
      * @param  mixed  $translation
      * @param  mixed  $text
@@ -541,16 +595,35 @@ class Orboni_WTE_Plugin
             return $translation;
         }
         $state = self::state(self::$showing);
+        $status = Orboni_WTE_Payments::booking_status(Orboni_WTE_Payments::booking_id(self::$showing));
+        if ($state === 'paid' && in_array($status, [Orboni_WTE_Payments::CANCELED, 'refunded'], true)) {
+            // Paid, then cancelled or refunded by the site.
+            return $status === 'refunded' ? __('Booking refunded', 'orboni-for-wp-travel-engine') : __('Booking cancelled', 'orboni-for-wp-travel-engine');
+        }
         if ($state === 'paid' || $state === 'elsewhere') {
             return $translation;
         }
         $titles = [
             'open' => __('Waiting for your payment', 'orboni-for-wp-travel-engine'),
-            'expired' => __('Booking released', 'orboni-for-wp-travel-engine'),
+            'expired' => Orboni_WTE_Payments::meta(self::$showing, Orboni_WTE_Payments::META_CLOSED) === 'reversed'
+                ? __('Booking cancelled', 'orboni-for-wp-travel-engine') : __('Booking released', 'orboni-for-wp-travel-engine'),
             'moving' => __('Payment on its way', 'orboni-for-wp-travel-engine'),
             'held' => __('Payment received', 'orboni-for-wp-travel-engine'),
         ];
+        if ($state === 'reversed_part' && Orboni_WTE_Payments::released(self::$showing)) {
+            $titles['reversed_part'] = __('Booking cancelled', 'orboni-for-wp-travel-engine');
+        }
+        if ($state === 'open' && Orboni_WTE_Payments::passed(self::$showing)) {
+            // Its booking was left to another payment that is still pending: this one is not to be paid now.
+            $titles['open'] = __('Payment not complete', 'orboni-for-wp-travel-engine');
+        }
+        if (isset($titles[$state])) {
+            return $titles[$state];
+        }
 
-        return $titles[$state] ?? __('Booking not confirmed', 'orboni-for-wp-travel-engine');
+        // A booking that is not Pending (a payment of the rest, one set by hand) may be confirmed already: only the payment
+        // is not complete. A booking this payment holds is Pending.
+        return in_array($status, [Orboni_WTE_Payments::PENDING, Orboni_WTE_Payments::CANCELED, 'refunded'], true)
+            ? __('Booking not confirmed', 'orboni-for-wp-travel-engine') : __('Payment not complete', 'orboni-for-wp-travel-engine');
     }
 }

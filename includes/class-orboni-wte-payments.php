@@ -1751,6 +1751,37 @@ class Orboni_WTE_Payments
         return in_array('expired:partially_paid', $states ?? self::states($payment_id), true);
     }
 
+    /** Money that paid the payment left the chain (Orboni reversed its page), and no page has paid it since. */
+    public static function reversed($payment_id)
+    {
+        return self::step($payment_id)[0] === self::REVERSED_STEP;
+    }
+
+    /**
+     * The page that paid the payment closed part paid when part of its money
+     * left the chain (Orboni's reversal leaves such a page expired, partly
+     * paid, held for the site's review): what is left of it waits for the
+     * site, as part paid does.
+     *
+     * @param  array<string, string>|null  $states  the pages' states to judge, when not as kept
+     */
+    public static function reversed_part($payment_id, $states = null)
+    {
+        [$step, $by] = self::step($payment_id);
+
+        return $step === self::REVERSED_STEP && (($states ?? self::states($payment_id))[$by] ?? '') === 'expired:partially_paid';
+    }
+
+    /**
+     * The payment's page ended unpaid while another payment of its booking
+     * was pending, so the booking was left to that one ({@see release()}),
+     * and that payment is pending still.
+     */
+    public static function passed($payment_id)
+    {
+        return self::mark($payment_id) === 'passed' && self::other_pending($payment_id) > 0;
+    }
+
     /** The payment's current page is still open, by its own time: it can be paid. */
     public static function page_open($payment_id)
     {
@@ -2331,7 +2362,8 @@ class Orboni_WTE_Payments
         $other = $held ? self::other_pending($payment_id) : 0;
         if ($other > 0) {
             $held = false;
-            self::set_meta($payment_id, self::META_BOOKING, '');
+            // Marked so: the customer is told another payment is pending, never invited to pay this one beside it.
+            self::set_meta($payment_id, self::META_BOOKING, 'passed');
             self::note($payment_id, sprintf(
                 /* translators: %d: the other payment's number */
                 __('The Orboni payment page ended with nothing paid. The booking was left as it is, holding its seats: another of its payments (#%d) is still pending, so it is no longer this payment\'s to cancel.', 'orboni-for-wp-travel-engine'),
